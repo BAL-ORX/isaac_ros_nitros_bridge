@@ -40,9 +40,21 @@ set_target_properties(image_converter_node PROPERTIES
   INSTALL_RPATH_USE_LINK_PATH TRUE
 )
 
-
 rclcpp_components_register_nodes(image_converter_node "nvidia::isaac_ros::nitros_bridge::ImageConverterNode")
 set(node_plugins "${node_plugins}nvidia::isaac_ros::nitros_bridge::ImageConverterNode;$<TARGET_FILE:image_converter_node>\n")
+
+
+# TensorList converter node
+ament_auto_add_library(tensor_list_converter_node SHARED src/tensor_list_converter_node.cpp)
+target_link_libraries(tensor_list_converter_node CUDA::cuda_driver)
+set_target_properties(tensor_list_converter_node PROPERTIES
+  BUILD_WITH_INSTALL_RPATH TRUE
+  BUILD_RPATH_USE_ORIGIN TRUE
+  INSTALL_RPATH_USE_LINK_PATH TRUE
+)
+
+rclcpp_components_register_nodes(tensor_list_converter_node "nvidia::isaac_ros::nitros_bridge::TensorListConverterNode")
+set(node_plugins "${node_plugins}nvidia::isaac_ros::nitros_bridge::TensorListConverterNode;$<TARGET_FILE:tensor_list_converter_node>\n")
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
@@ -55,7 +67,14 @@ if(BUILD_TESTING)
   endif()
 
   find_package(launch_testing_ament_cmake REQUIRED)
-  # add_launch_test(test/isaac_ros_nitros_bridge_test_pol.py TIMEOUT "15")
+  add_launch_test(test/isaac_ros_nitros_bridge_image_pol.py TIMEOUT "60")
+  add_launch_test(test/isaac_ros_nitros_bridge_tensor_list_pol.py TIMEOUT "60")
 endif()
+
+
+# Embed versioning information into installed files
+ament_index_get_resource(ISAAC_ROS_COMMON_CMAKE_PATH isaac_ros_common_cmake_path isaac_ros_common)
+include("${ISAAC_ROS_COMMON_CMAKE_PATH}/isaac_ros_common-version-info.cmake")
+generate_version_info(${PROJECT_NAME})
 
 ament_auto_package(INSTALL_TO_SHARE launch)

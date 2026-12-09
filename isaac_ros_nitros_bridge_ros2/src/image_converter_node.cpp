@@ -23,7 +23,6 @@
 #include "isaac_ros_nitros_bridge_ros2/image_converter_node.hpp"
 #include "sensor_msgs/image_encodings.hpp"
 
-
 #define SYS_pidfd_getfd_nitros_bridge 438
 
 
@@ -36,36 +35,103 @@ namespace nitros_bridge
 
 ImageConverterNode::ImageConverterNode(const rclcpp::NodeOptions options)
 : rclcpp::Node("image_converter_node", options),
-  nitros_pub_{std::make_shared<nvidia::isaac_ros::nitros::ManagedNitrosPublisher<
-        nvidia::isaac_ros::nitros::NitrosImage>>(
-      this, "ros2_output_image",
-      nvidia::isaac_ros::nitros::nitros_image_rgb8_t::supported_type_name)},
-  bridge_image_pub_{create_publisher<isaac_ros_nitros_bridge_interfaces::msg::NitrosBridgeImage>(
-      "ros2_output_bridge_image", 10)},
-  nitros_sub_{std::make_shared<nvidia::isaac_ros::nitros::ManagedNitrosSubscriber<
-        nvidia::isaac_ros::nitros::NitrosImageView>>(
-      this, "ros2_input_image", nvidia::isaac_ros::nitros::nitros_image_rgb8_t::supported_type_name,
-      std::bind(&ImageConverterNode::ROS2To1Callback, this,
-      std::placeholders::_1))},
-  bridge_image_sub_{create_subscription<isaac_ros_nitros_bridge_interfaces::msg::NitrosBridgeImage>(
-      "ros2_input_bridge_image", 10, std::bind(&ImageConverterNode::ROS1To2Callback, this,
-      std::placeholders::_1))},
-  num_blocks_(declare_parameter<int64_t>("num_blocks", 40))
+  num_blocks_(declare_parameter<int64_t>("num_blocks", 40)),
+  // Timeout in microseconds: duration to wait after refcount reaches 0 before recycling the buffer
+  timeout_(declare_parameter<int64_t>("timeout", 500)),
+  bridge_pub_qos_{::isaac_ros::common::AddQosParameter(*this, "DEFAULT", "bridge_pub_qos")},
+  bridge_sub_qos_{::isaac_ros::common::AddQosParameter(*this, "DEFAULT", "bridge_sub_qos")},
+  nitros_pub_qos_{::isaac_ros::common::AddQosParameter(*this, "DEFAULT", "nitros_pub_qos")},
+  nitros_sub_qos_{::isaac_ros::common::AddQosParameter(*this, "DEFAULT", "nitros_sub_qos")}
 {
   cudaSetDevice(0);
-  cuDevicePrimaryCtxRetain(&m_ctx, 0);
+  cuDevicePrimaryCtxRetain(&ctx_, 0);
+  auto cuda_err = cudaStreamCreateWithFlags(&cuda_stream_, cudaStreamNonBlocking);
+  if (cuda_err != cudaSuccess) {
+    throw std::runtime_error("[NITROS Bridge] cudaStreamCreateWithFlags Error");
+  }
+
+  cudaEventCreateWithFlags(&event_, cudaEventInterprocess | cudaEventDisableTiming);
+  cudaIpcGetEventHandle(reinterpret_cast<cudaIpcEventHandle_t *>(&ipc_event_handle_), event_);
+
+  rclcpp::PublisherOptions nitros_pub_options;
+  nitros_pub_options.use_intra_process_comm = rclcpp::IntraProcessSetting::Enable;
+  rclcpp::SubscriptionOptions nitros_sub_options;
+  nitros_sub_options.use_intra_process_comm = rclcpp::IntraProcessSetting::Enable;
+
+  bridge_image_pub_ = create_publisher<isaac_ros_nitros_bridge_interfaces::msg::NitrosBridgeImage>(
+    "ros2_output_bridge_image", bridge_pub_qos_);
+
+  bridge_image_sub_ = create_subscription<
+    isaac_ros_nitros_bridge_interfaces::msg::NitrosBridgeImage>(
+    "ros2_input_bridge_image", bridge_sub_qos_,
+    std::bind(&ImageConverterNode::BridgeToROSCallback, this, std::placeholders::_1));
+
+  nitros_pub_ = create_publisher<nvidia::isaac_ros::nitros::NitrosImage>(
+    "ros2_output_image", nitros_pub_qos_, nitros_pub_options);
+
+  nitros_sub_ = create_subscription<nvidia::isaac_ros::nitros::NitrosImage>(
+    "ros2_input_image", nitros_sub_qos_,
+    std::bind(&ImageConverterNode::ROSToBridgeCallback, this, std::placeholders::_1),
+    nitros_sub_options);
 }
 
-ImageConverterNode::~ImageConverterNode() = default;
+ImageConverterNode::~ImageConverterNode()
+{
+  if (cuda_stream_ != nullptr) {
+    cudaStreamDestroy(cuda_stream_);
+  }
+}
 
-
-void ImageConverterNode::ROS1To2Callback(
+void ImageConverterNode::BridgeToROSCallback(
   const isaac_ros_nitros_bridge_interfaces::msg::NitrosBridgeImage::SharedPtr msg)
 {
-  cuCtxSetCurrent(m_ctx);
+  cuCtxSetCurrent(ctx_);
 
   CUdeviceptr gpu_buffer = 0ULL;
   CUmemGenericAllocationHandle generic_allocation_handle;
+
+  auto pid = msg->data[0];
+  auto fd = msg->data[1];
+
+  auto msg_uid = msg->uid;
+  cudaEvent_t event;
+  cudaIpcEventHandle_t event_handle;
+
+  // Construct CUDA IPC event handle if it exists
+  if (msg->cuda_event_handle.size() != 0) {
+    if (msg->cuda_event_handle.size() != sizeof(cudaIpcEventHandle_t)) {
+      RCLCPP_ERROR(this->get_logger(), "Invalid event handle size.");
+      return;
+    }
+    memcpy(&event_handle, msg->cuda_event_handle.data(), sizeof(cudaIpcEventHandle_t));
+    auto err = cudaIpcOpenEventHandle(&event, event_handle);
+    if (err != cudaSuccess) {
+      RCLCPP_ERROR(
+        this->get_logger(), "cudaIpcOpenEventHandle failed: %s",
+        cudaGetErrorString(err));
+      return;
+    }
+
+    // The event may record the completion of the previous operation
+    err = cudaEventSynchronize(event);
+    if (err != cudaSuccess) {
+      RCLCPP_ERROR(
+        this->get_logger(), "CUDA event synchronize failed: %s",
+        cudaGetErrorString(err));
+      return;
+    }
+  }
+
+  // Compare UID if exists
+  std::shared_ptr<HostIPCBuffer> host_ipc_buffer;
+  if (!msg_uid.empty()) {
+    std::string shm_name = std::to_string(pid) + std::to_string(fd);
+    host_ipc_buffer = std::make_shared<HostIPCBuffer>(shm_name, HostIPCBuffer::Mode::OPEN);
+    if (!host_ipc_buffer->refcoun_inc_if_uid_match(msg_uid)) {
+      RCLCPP_WARN(this->get_logger(), "Failed to match UID, skip.");
+      return;
+    }
+  }
 
   if (handle_ptr_map_.find(msg->data.data()[1]) != handle_ptr_map_.end()) {
     gpu_buffer = handle_ptr_map_[msg->data.data()[1]];
@@ -90,6 +156,7 @@ void ImageConverterNode::ROS1To2Callback(
       RCLCPP_ERROR(
         this->get_logger(), "Failed to call cuMemImportFromShareableHandle %s",
         error_str);
+      throw std::runtime_error("[NITROS Bridge] cuMemImportFromShareableHandle Error");
     }
 
     CUmemAllocationProp prop = {};
@@ -107,6 +174,8 @@ void ImageConverterNode::ROS1To2Callback(
       RCLCPP_ERROR(
         this->get_logger(), "Failed to call cuMemGetAllocationGranularity %s",
         error_str);
+      throw std::runtime_error(
+              "[NITROS Bridge] cuMemGetAllocationGranularity Error");
     }
 
     auto alloc_size = msg->height * msg->step;
@@ -117,14 +186,16 @@ void ImageConverterNode::ROS1To2Callback(
     if (CUDA_SUCCESS != cuda_err) {
       const char * error_str = NULL;
       cuGetErrorString(cuda_err, &error_str);
-      RCLCPP_ERROR(this->get_logger(), "Failed to call cuMemCreate %s", error_str);
+      RCLCPP_ERROR(this->get_logger(), "Failed to call cuMemAddressReserve %s", error_str);
+      throw std::runtime_error("[NITROS Bridge] cuMemAddressReserve Error");
     }
 
     cuda_err = cuMemMap(gpu_buffer, alloc_size, 0, generic_allocation_handle, 0);
     if (CUDA_SUCCESS != cuda_err) {
       const char * error_str = NULL;
       cuGetErrorString(cuda_err, &error_str);
-      RCLCPP_ERROR(this->get_logger(), "Failed to call cuMemCreate %s", error_str);
+      RCLCPP_ERROR(this->get_logger(), "Failed to call cuMemMap %s", error_str);
+      throw std::runtime_error("[NITROS Bridge] cuMemMap Error");
     }
 
     CUmemAccessDesc accessDesc = {};
@@ -136,58 +207,86 @@ void ImageConverterNode::ROS1To2Callback(
       const char * error_str = NULL;
       cuGetErrorString(cuda_err, &error_str);
       RCLCPP_ERROR(this->get_logger(), "Failed to call cuMemSetAccess %s", error_str);
+      throw std::runtime_error("[NITROS Bridge] cuMemMap Error");
     }
     handle_ptr_map_[msg->data.data()[1]] = gpu_buffer;
   }
 
-  nvidia::isaac_ros::nitros::NitrosImage nitros_image =
-    nvidia::isaac_ros::nitros::NitrosImageBuilder()
-    .WithHeader(msg->header)
-    .WithEncoding(img_encodings::RGB8)
-    .WithDimensions(msg->height, msg->width)
-    .WithGpuData(reinterpret_cast<void *>(gpu_buffer))
-    .Build();
+  auto host_ipc_buffer_ptr = host_ipc_buffer;
+  auto deleter = [host_ipc_buffer_ptr](uint8_t * p) {
+      (void)p;
+      if (host_ipc_buffer_ptr) {
+        host_ipc_buffer_ptr->refcount_dec();
+      }
+    };
+
+  nvidia::isaac_ros::nitros::NitrosImage nitros_image;
+  {
+    [[maybe_unused]] auto write_handle = nitros_image.from_external(
+      reinterpret_cast<void *>(gpu_buffer),
+      msg->height * msg->step,
+      msg->width, msg->height, msg->step, msg->encoding, cuda_stream_, deleter);
+  }
+  nitros_image.timestamp_sec = msg->header.stamp.sec;
+  nitros_image.timestamp_nsec = msg->header.stamp.nanosec;
+  nitros_image.frame_id = msg->header.frame_id;
 
   nitros_pub_->publish(nitros_image);
+
+  RCLCPP_DEBUG(this->get_logger(), "NITROS Image is Published from NITROS Bridge.");
 }
 
-void ImageConverterNode::ROS2To1Callback(const nvidia::isaac_ros::nitros::NitrosImageView view)
+void ImageConverterNode::ROSToBridgeCallback(
+  const nvidia::isaac_ros::nitros::NitrosImage::SharedPtr msg)
 {
-  cuCtxSetCurrent(m_ctx);
+  cuCtxSetCurrent(ctx_);
+
+  const size_t image_size_bytes = msg->get_data_size();
 
   if (first_msg_received_ == false) {
-    ipc_buffer_manager_ = std::make_shared<IPCBufferManager>(num_blocks_, view.GetSizeInBytes());
+    ipc_buffer_manager_ = std::make_shared<IPCBufferManager>(
+      num_blocks_, image_size_bytes, timeout_);
     first_msg_received_ = true;
   }
 
-  isaac_ros_nitros_bridge_interfaces::msg::NitrosBridgeImage img_msg;
-  img_msg.header.frame_id = view.GetFrameId();
-  img_msg.header.stamp.sec = view.GetTimestampSeconds();
-  img_msg.header.stamp.nanosec = view.GetTimestampNanoseconds();
-  img_msg.height = view.GetHeight();
-  img_msg.width = view.GetWidth();
-  img_msg.encoding = view.GetEncoding();
-  img_msg.step = view.GetSizeInBytes() / view.GetHeight();
+  auto ipc_buffer = ipc_buffer_manager_->find_next_available_buffer();
 
-  auto cuda_err = cuMemcpyDtoD(
-    ipc_buffer_manager_->get_cur_buffer_ptr(),
-    (CUdeviceptr)(view.GetGpuData()),
-    view.GetSizeInBytes());
-  if (CUDA_SUCCESS != cuda_err) {
-    const char * error_str = NULL;
-    cuGetErrorString(cuda_err, &error_str);
+  isaac_ros_nitros_bridge_interfaces::msg::NitrosBridgeImage img_msg;
+  img_msg.header.frame_id = msg->get_frame_id();
+  img_msg.header.stamp.sec = msg->get_timestamp_sec();
+  img_msg.header.stamp.nanosec = msg->get_timestamp_nsec();
+  img_msg.height = msg->height;
+  img_msg.width = msg->width;
+  img_msg.encoding = msg->encoding;
+  img_msg.step = msg->step;
+
+  auto read_handle = msg->get_read_handle(cuda_stream_);
+  auto cuda_err = cudaMemcpyAsync(
+    reinterpret_cast<void *>(ipc_buffer->d_ptr),
+    read_handle.get_ptr(),
+    image_size_bytes,
+    cudaMemcpyDeviceToDevice,
+    cuda_stream_);
+  if (cudaSuccess != cuda_err) {
     RCLCPP_ERROR(
-      rclcpp::get_logger("IPCBufferManager"), "Failed to call cuMemcpyDtoD %s",
-      error_str);
+      this->get_logger(), "Failed to call cudaMemcpyAsync %s",
+      cudaGetErrorString(cuda_err));
+    throw std::runtime_error("[NITROS Bridge] cudaMemcpyAsync Error");
   }
 
-  // cuMemcpyDtoD is an aysnchronize call, wait until it complete.
-  cuCtxSynchronize();
+  cuda_err = cudaStreamSynchronize(cuda_stream_);
+  if (cudaSuccess != cuda_err) {
+    RCLCPP_ERROR(
+      this->get_logger(), "Failed to synchronize CUDA stream %s",
+      cudaGetErrorString(cuda_err));
+    throw std::runtime_error("[NITROS Bridge] cudaStreamSynchronize Error");
+  }
 
-  img_msg.data.push_back(ipc_buffer_manager_->get_cur_ipc_mem_handle()[0]);
-  img_msg.data.push_back(ipc_buffer_manager_->get_cur_ipc_mem_handle()[1]);
+  img_msg.data.push_back(ipc_buffer->pid);
+  img_msg.data.push_back(ipc_buffer->fd);
+  img_msg.uid = ipc_buffer->uid;
+  img_msg.device_id = 0;
 
-  ipc_buffer_manager_->next();
   bridge_image_pub_->publish(img_msg);
 }
 
