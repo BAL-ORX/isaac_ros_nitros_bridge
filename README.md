@@ -34,7 +34,9 @@ the receiver (root, or `CAP_SYS_PTRACE`). The Isaac ROS workspace template's
 
 ## Changes from NVIDIA's version
 
-All in `isaac_ros_nitros_bridge_ros2`; the other files are NVIDIA's, unchanged.
+All in `isaac_ros_nitros_bridge_ros2`, except that the sample bags in
+`resources/` (Git LFS, about 420 MB) are removed. The other files are
+NVIDIA's, unchanged.
 
 - Only the image converter is built; the tensor-list converter, tests and
   launch files are removed. No `isaac_ros_test` or
