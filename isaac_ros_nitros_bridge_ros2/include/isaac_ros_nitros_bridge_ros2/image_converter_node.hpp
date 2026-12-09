@@ -14,6 +14,8 @@
 // limitations under the License.
 //
 // SPDX-License-Identifier: Apache-2.0
+//
+// Modified by BAL-ORX in 2026: see README.md for the changes.
 
 #ifndef ISAAC_ROS_NITROS_BRIDGE_ROS2__IMAGE_CONVERTER_NODE_HPP_
 #define ISAAC_ROS_NITROS_BRIDGE_ROS2__IMAGE_CONVERTER_NODE_HPP_
@@ -23,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "rclcpp/rclcpp.hpp"
@@ -57,6 +60,28 @@ private:
   // Copy NITROS image data into IPC memory pool and convert to bridge message
   void ROSToBridgeCallback(const nvidia::isaac_ros::nitros::NitrosImage::SharedPtr msg);
 
+  // The callbacks' bodies. They may throw; the callbacks log and skip instead,
+  // so that one bad message doesn't end the whole component container.
+  void BridgeToROS(
+    const isaac_ros_nitros_bridge_interfaces::msg::NitrosBridgeImage::SharedPtr msg);
+  void ROSToBridge(const nvidia::isaac_ros::nitros::NitrosImage::SharedPtr msg);
+
+  // A sender's buffer mapped into this process
+  struct ImportedBuffer
+  {
+    CUdeviceptr ptr;
+    size_t size;
+  };
+
+  // Map the sender's buffer (pid, fd) of at least `size` bytes into this
+  // process. Returns false, having logged why and undone any partial work, if
+  // that fails.
+  bool ImportBuffer(int32_t pid, int32_t fd, size_t size, ImportedBuffer & imported);
+
+  // Unmap the buffers of senders that have exited. A restarted sender
+  // allocates new buffers, and the old mappings would keep the old ones alive.
+  void ReleaseBuffersOfExitedSenders();
+
   // Publisher for output NitrosImage messages
   rclcpp::Publisher<nvidia::isaac_ros::nitros::NitrosImage>::SharedPtr nitros_pub_;
   // Publisher for output bridge messages
@@ -72,8 +97,8 @@ private:
   int64_t num_blocks_;
   // Timeout in microsec to waiting for a buffer to be available
   int64_t timeout_;
-  // Map between FD and device memory pointer
-  std::map<int32_t, CUdeviceptr> handle_ptr_map_;
+  // Map from the sender's (PID, FD) to the imported device memory
+  std::map<std::pair<int32_t, int32_t>, ImportedBuffer> handle_ptr_map_;
   // CUDA IPC memory pool manager
   std::shared_ptr<IPCBufferManager> ipc_buffer_manager_;
   // If received the first message

@@ -14,6 +14,8 @@
 // limitations under the License.
 //
 // SPDX-License-Identifier: Apache-2.0
+//
+// Modified by BAL-ORX in 2026: see README.md for the changes.
 
 #ifndef ISAAC_ROS_NITROS_BRIDGE_ROS2__IPC_BUFFER_MANAGER_HPP_
 #define ISAAC_ROS_NITROS_BRIDGE_ROS2__IPC_BUFFER_MANAGER_HPP_
@@ -24,8 +26,10 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include <boost/uuid/uuid.hpp>
 #include <boost/uuid/uuid_generators.hpp>
@@ -66,7 +70,8 @@ struct HostIPCBuffer
   std::shared_ptr<boost::interprocess::mapped_region> shm_ptr_ = nullptr;
   boost::uuids::uuid * uid_ = nullptr;
   int32_t * refcount_ = nullptr;
-  int start_time_ = 0;
+  // When the buffer was last handed out, in microseconds since the epoch
+  int64_t start_time_ = 0;
 
   HostIPCBuffer(const std::string & shm_name, const Mode mode)
   {
@@ -269,28 +274,41 @@ public:
     }
   }
 
-  // Move the index to next available device memory block
-  std::shared_ptr<DeviceIPCBuffer> find_next_available_buffer()
+  // Size in bytes of the images the buffers were allocated for
+  size_t buffer_size() const {return buffer_step_;}
+
+  // Move the index to next available device memory block. Returns nullptr if
+  // receivers still hold every buffer after `max_wait`: a receiver that
+  // crashed while holding a buffer never releases it, and waiting forever
+  // would stall the sender's executor.
+  std::shared_ptr<DeviceIPCBuffer> find_next_available_buffer(
+    std::chrono::milliseconds max_wait = std::chrono::milliseconds(100))
   {
+    const auto deadline = std::chrono::steady_clock::now() + max_wait;
     auto last_handle_index = current_handle_index_;
     while (true) {
       auto current_time = std::chrono::duration_cast<std::chrono::microseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
       // TODO(yuankunz) ：Reset the timeout everytime the refount is 0
       auto start_time = host_ipc_buffers_[current_handle_index_]->start_time_;
-      if (current_time - start_time > timeout_) {
-        if (host_ipc_buffers_[current_handle_index_]->reset_if_refcount_zero()) {
-          device_ipc_buffers_[current_handle_index_]->uid =
-            host_ipc_buffers_[current_handle_index_]->get_uid();
-          auto ret_device_buffer = device_ipc_buffers_[current_handle_index_];
-          current_handle_index_ = (current_handle_index_ + 1) % buffer_count_;
-          return ret_device_buffer;
-        }
-      } else {
+      if (current_time - start_time > timeout_ &&
+        host_ipc_buffers_[current_handle_index_]->reset_if_refcount_zero())
+      {
+        device_ipc_buffers_[current_handle_index_]->uid =
+          host_ipc_buffers_[current_handle_index_]->get_uid();
+        auto ret_device_buffer = device_ipc_buffers_[current_handle_index_];
         current_handle_index_ = (current_handle_index_ + 1) % buffer_count_;
+        return ret_device_buffer;
       }
+      // Too recent, or still held by a receiver: try the next one. (Waiting
+      // here for a held buffer would let one that is never released block
+      // all the others.)
+      current_handle_index_ = (current_handle_index_ + 1) % buffer_count_;
       if (current_handle_index_ == last_handle_index) {
-        RCLCPP_INFO(
+        if (std::chrono::steady_clock::now() >= deadline) {
+          return nullptr;
+        }
+        RCLCPP_DEBUG(
           rclcpp::get_logger("IPCBufferManager"), "No available buffer, re-check after 1 ms");
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }

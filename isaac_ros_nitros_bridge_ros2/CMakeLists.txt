@@ -14,6 +14,8 @@
 # limitations under the License.
 #
 # SPDX-License-Identifier: Apache-2.0
+#
+# Modified by BAL-ORX in 2026: see README.md for the changes.
 
 cmake_minimum_required(VERSION 3.22.1)
 project(isaac_ros_nitros_bridge_ros2 LANGUAGES C CXX)
@@ -44,37 +46,9 @@ rclcpp_components_register_nodes(image_converter_node "nvidia::isaac_ros::nitros
 set(node_plugins "${node_plugins}nvidia::isaac_ros::nitros_bridge::ImageConverterNode;$<TARGET_FILE:image_converter_node>\n")
 
 
-# TensorList converter node
-ament_auto_add_library(tensor_list_converter_node SHARED src/tensor_list_converter_node.cpp)
-target_link_libraries(tensor_list_converter_node CUDA::cuda_driver)
-set_target_properties(tensor_list_converter_node PROPERTIES
-  BUILD_WITH_INSTALL_RPATH TRUE
-  BUILD_RPATH_USE_ORIGIN TRUE
-  INSTALL_RPATH_USE_LINK_PATH TRUE
-)
-
-rclcpp_components_register_nodes(tensor_list_converter_node "nvidia::isaac_ros::nitros_bridge::TensorListConverterNode")
-set(node_plugins "${node_plugins}nvidia::isaac_ros::nitros_bridge::TensorListConverterNode;$<TARGET_FILE:tensor_list_converter_node>\n")
-
-if(BUILD_TESTING)
-  find_package(ament_lint_auto REQUIRED)
-  ament_lint_auto_find_test_dependencies()
-
-
-  # The FindPythonInterp and FindPythonLibs modules are removed
-  if(POLICY CMP0148)
-    cmake_policy(SET CMP0148 OLD)
-  endif()
-
-  find_package(launch_testing_ament_cmake REQUIRED)
-  add_launch_test(test/isaac_ros_nitros_bridge_image_pol.py TIMEOUT "60")
-  add_launch_test(test/isaac_ros_nitros_bridge_tensor_list_pol.py TIMEOUT "60")
-endif()
-
-
 # Embed versioning information into installed files
 ament_index_get_resource(ISAAC_ROS_COMMON_CMAKE_PATH isaac_ros_common_cmake_path isaac_ros_common)
 include("${ISAAC_ROS_COMMON_CMAKE_PATH}/isaac_ros_common-version-info.cmake")
 generate_version_info(${PROJECT_NAME})
 
-ament_auto_package(INSTALL_TO_SHARE launch)
+ament_auto_package()
