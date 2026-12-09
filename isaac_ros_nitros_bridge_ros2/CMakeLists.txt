@@ -14,6 +14,8 @@
 # limitations under the License.
 #
 # SPDX-License-Identifier: Apache-2.0
+#
+# Modified by BAL-ORX in 2026: see README.md for the changes.
 
 cmake_minimum_required(VERSION 3.22.1)
 project(isaac_ros_nitros_bridge_ros2 LANGUAGES C CXX)
@@ -40,22 +42,13 @@ set_target_properties(image_converter_node PROPERTIES
   INSTALL_RPATH_USE_LINK_PATH TRUE
 )
 
-
 rclcpp_components_register_nodes(image_converter_node "nvidia::isaac_ros::nitros_bridge::ImageConverterNode")
 set(node_plugins "${node_plugins}nvidia::isaac_ros::nitros_bridge::ImageConverterNode;$<TARGET_FILE:image_converter_node>\n")
 
-if(BUILD_TESTING)
-  find_package(ament_lint_auto REQUIRED)
-  ament_lint_auto_find_test_dependencies()
 
+# Embed versioning information into installed files
+ament_index_get_resource(ISAAC_ROS_COMMON_CMAKE_PATH isaac_ros_common_cmake_path isaac_ros_common)
+include("${ISAAC_ROS_COMMON_CMAKE_PATH}/isaac_ros_common-version-info.cmake")
+generate_version_info(${PROJECT_NAME})
 
-  # The FindPythonInterp and FindPythonLibs modules are removed
-  if(POLICY CMP0148)
-    cmake_policy(SET CMP0148 OLD)
-  endif()
-
-  find_package(launch_testing_ament_cmake REQUIRED)
-  # add_launch_test(test/isaac_ros_nitros_bridge_test_pol.py TIMEOUT "15")
-endif()
-
-ament_auto_package(INSTALL_TO_SHARE launch)
+ament_auto_package()
